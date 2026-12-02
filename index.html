@@ -570,18 +570,55 @@
       });
     }
 
-    async function comprimirImagem(file) {
+    async function obterImagemDaPrevia(file, indice) {
+      const imagens = preview.querySelectorAll('.photo-item img');
+      const imagemPrevia = imagens[indice];
+
+      if (imagemPrevia) {
+        try {
+          if (!imagemPrevia.complete || !imagemPrevia.naturalWidth) {
+            await new Promise((resolve, reject) => {
+              imagemPrevia.addEventListener('load', resolve, { once: true });
+              imagemPrevia.addEventListener('error', reject, { once: true });
+              // Evita espera infinita em navegadores móveis.
+              setTimeout(() => reject(new Error('A prévia da imagem não terminou de carregar.')), 12000);
+            });
+          }
+
+          if (imagemPrevia.naturalWidth > 0 && imagemPrevia.naturalHeight > 0) {
+            return {
+              imagem: imagemPrevia,
+              temporaria: false
+            };
+          }
+        } catch (erroPrevia) {
+          // Se a prévia não estiver disponível, tenta a conversão/decodificação alternativa.
+        }
+      }
+
+      const preparado = await prepararArquivoImagem(file);
+      const imagem = await decodificarImagem(
+        preparado,
+        file.name || 'fotografia'
+      );
+
+      return {
+        imagem: imagem,
+        temporaria: true
+      };
+    }
+
+    async function comprimirImagem(file, indice) {
       let imagemDecodificada = null;
+      let imagemTemporaria = false;
 
       try {
-        const arquivoPreparado = await prepararArquivoImagem(file);
-        imagemDecodificada = await decodificarImagem(
-          arquivoPreparado,
-          file.name || 'fotografia'
-        );
+        const origem = await obterImagemDaPrevia(file, indice);
+        imagemDecodificada = origem.imagem;
+        imagemTemporaria = origem.temporaria;
 
-        const larguraOriginal = imagemDecodificada.width;
-        const alturaOriginal = imagemDecodificada.height;
+        const larguraOriginal = imagemDecodificada.naturalWidth || imagemDecodificada.width;
+        const alturaOriginal = imagemDecodificada.naturalHeight || imagemDecodificada.height;
 
         if (!larguraOriginal || !alturaOriginal) {
           throw new Error('A fotografia "' + file.name + '" não possui dimensões válidas.');
@@ -685,6 +722,7 @@
         );
       } finally {
         if (
+          imagemTemporaria &&
           imagemDecodificada &&
           typeof imagemDecodificada.close === 'function'
         ) {
@@ -774,7 +812,9 @@
       try {
         button.textContent = 'PREPARANDO FOTOGRAFIAS...';
         const fotos = await Promise.all(
-          fotosSelecionadas.map(comprimirImagem)
+          fotosSelecionadas.map((arquivo, indice) =>
+            comprimirImagem(arquivo, indice)
+          )
         );
 
         const requestId = (
