@@ -348,10 +348,10 @@
 
           <label for="fotos">FOTOGRAFIAS (OPCIONAL)</label>
           <input id="fotos" type="file"
-                 accept="image/jpeg,image/png,image/webp" multiple>
+                 accept="image/*,.jpg,.jpeg,.png,.webp,.heic,.heif" multiple>
 
           <p class="photo-help">
-            Anexe até 3 fotografias (JPG, PNG ou WEBP). Você pode selecionar uma de cada vez.
+            Anexe até 3 fotografias. Aceitamos imagens da câmera do celular (JPG, PNG, WEBP e HEIC/HEIF). Você pode selecionar uma de cada vez.
             As imagens serão vinculadas ao protocolo da denúncia.
           </p>
 
@@ -385,6 +385,7 @@
     Prefeitura Municipal de Iguaba Grande · Secretaria Municipal de Segurança e Ordem Pública · Setor de Posturas
   </footer>
 
+  <script src="https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js"></script>
   <script>
     const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbx1w1cdnVYksJRs85cqGsGK5YgbppAOsyPJlV0FgBtW-1kXsagtvFMwFFv_Qxj0klHGvA/exec';
 
@@ -460,8 +461,18 @@
       }
 
       for (const file of novasFotos) {
-        if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-          mostrarErro('Formato não permitido. Selecione imagens JPG, PNG ou WEBP.');
+        const tipo = String(file.type || '').toLowerCase();
+        const nome = String(file.name || '').toLowerCase();
+        const extensaoImagem = /\.(jpe?g|png|webp|heic|heif)$/i.test(nome);
+        const tipoImagem = tipo.startsWith('image/') || extensaoImagem;
+
+        if (!tipoImagem) {
+          mostrarErro('O arquivo "' + file.name + '" não parece ser uma imagem. Escolha uma fotografia.');
+          return;
+        }
+
+        if (file.size === 0) {
+          mostrarErro('O arquivo "' + file.name + '" está vazio ou não pôde ser acessado pelo navegador. Tente selecionar a foto novamente pela Galeria.');
           return;
         }
       }
@@ -470,154 +481,216 @@
       mostrarFotos();
     });
 
-    function comprimirImagem(file) {
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
+    function ehFormatoHeic(file) {
+      const tipo = String(file.type || '').toLowerCase();
+      const nome = String(file.name || '').toLowerCase();
 
-        reader.onerror = () => reject(
-          new Error('Não foi possível ler uma das fotografias.')
-        );
+      return tipo.includes('heic') ||
+             tipo.includes('heif') ||
+             /\.(heic|heif)$/i.test(nome);
+    }
 
-        reader.onload = () => {
-          const img = new Image();
-
-          img.onerror = () => reject(
-            new Error('Uma das fotografias está inválida.')
+    async function prepararArquivoImagem(file) {
+      // HEIC/HEIF é comum em fotos de iPhone e não é decodificado
+      // nativamente por vários navegadores. Converte no próprio celular.
+      if (ehFormatoHeic(file)) {
+        if (typeof window.heic2any !== 'function') {
+          throw new Error(
+            'A foto "' + file.name + '" está no formato HEIC/HEIF, mas o conversor não carregou. Conecte o celular à internet e tente novamente.'
           );
+        }
 
-          img.onload = () => {
-            const max = 1600;
-            const escala = Math.min(1, max / Math.max(img.width, img.height));
+        const convertido = await window.heic2any({
+          blob: file,
+          toType: 'image/jpeg',
+          quality: 0.88
+        });
 
-            const canvas = document.createElement('canvas');
-            canvas.width = Math.max(1, Math.round(img.width * escala));
-            canvas.height = Math.max(1, Math.round(img.height * escala));
+        return Array.isArray(convertido) ? convertido[0] : convertido;
+      }
 
-            const contexto = canvas.getContext('2d');
+      return file;
+    }
 
-            if (!contexto) {
-              reject(new Error('Não foi possível processar uma das fotografias.'));
-              return;
-            }
+    async function decodificarImagem(blob, nomeArquivo) {
+      // Preferência por createImageBitmap: evita ler a foto original inteira
+      // como uma enorme string Base64 e costuma ser mais estável em celulares.
+      if (typeof createImageBitmap === 'function') {
+        try {
+          return await createImageBitmap(blob, {
+            imageOrientation: 'from-image'
+          });
+        } catch (erroBitmap) {
+          // Tenta o método tradicional abaixo como alternativa.
+        }
+      }
 
-            contexto.drawImage(img, 0, 0, canvas.width, canvas.height);
+      return await new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
 
-            const base64 = canvas.toDataURL('image/jpeg', 0.78).split(',')[1];
-            const tamanhoBytes = Math.floor(base64.length * 3 / 4);
-
-            if (tamanhoBytes > 2 * 1024 * 1024) {
-              reject(new Error('Uma fotografia ficou maior que 2 MB. Escolha uma imagem menor.'));
-              return;
-            }
-
-            resolve({
-              name: file.name,
-              mimeType: 'image/jpeg',
-              base64: base64
-            });
-          };
-
-          img.src = reader.result;
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          resolve(img);
         };
 
-        reader.readAsDataURL(file);
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error(
+            'O navegador não conseguiu abrir "' + nomeArquivo +
+            '". Se for uma foto HEIC/HEIF, tente novamente com internet ativa.'
+          ));
+        };
+
+        img.src = url;
       });
     }
 
-    function consultarResultado(requestId, iframe, postForm) {
+    function blobParaBase64(blob) {
       return new Promise((resolve, reject) => {
-        const inicio = Date.now();
-        const limiteMs = 90000;
-        let encerrado = false;
-        let temporizador = null;
-        let scriptAtual = null;
-        let numeroConsulta = 0;
+        const reader = new FileReader();
 
-        function limpar() {
-          if (temporizador) clearTimeout(temporizador);
-          if (scriptAtual) scriptAtual.remove();
-          try { delete window[callbackName]; } catch (_) {}
-          if (postForm && postForm.isConnected) postForm.remove();
-          if (iframe && iframe.isConnected) iframe.remove();
-        }
+        reader.onload = () => {
+          const resultado = String(reader.result || '');
+          const separador = resultado.indexOf(',');
 
-        const callbackName =
-          'retornoDenuncia_' +
-          Date.now() + '_' +
-          Math.floor(Math.random() * 1000000);
-
-        function finalizar(erro, resultado) {
-          if (encerrado) return;
-          encerrado = true;
-          limpar();
-
-          if (erro) reject(erro);
-          else resolve(resultado);
-        }
-
-        function consultar() {
-          if (encerrado) return;
-
-          if (Date.now() - inicio >= limiteMs) {
-            finalizar(new Error(
-              'O Google não confirmou o resultado em 90 segundos. ' +
-              'Não reenvie imediatamente: confira primeiro a planilha para evitar protocolo duplicado.'
-            ));
+          if (separador < 0) {
+            reject(new Error('Não foi possível preparar a fotografia comprimida.'));
             return;
           }
 
-          numeroConsulta++;
+          resolve(resultado.substring(separador + 1));
+        };
 
-          const script = document.createElement('script');
-          script.async = true;
-          scriptAtual = script;
+        reader.onerror = () => reject(
+          new Error('Falha ao preparar a fotografia comprimida para envio.')
+        );
 
-          const parametros = new URLSearchParams({
-            acao: 'consultar_envio',
-            requestId: requestId,
-            callback: callbackName,
-            _: String(Date.now()) + '_' + numeroConsulta
-          });
+        reader.readAsDataURL(blob);
+      });
+    }
 
-          window[callbackName] = function(data) {
-            if (encerrado) return;
+    async function comprimirImagem(file) {
+      let imagemDecodificada = null;
 
-            if (data && data.encontrado === true) {
-              if (data.resultado && data.resultado.sucesso === true) {
-                finalizar(null, data.resultado);
-              } else {
-                finalizar(new Error(
-                  data && data.resultado && data.resultado.mensagem
-                    ? data.resultado.mensagem
-                    : (data.mensagem || 'O Apps Script não conseguiu registrar a denúncia.')
-                ));
-              }
-              return;
-            }
+      try {
+        const arquivoPreparado = await prepararArquivoImagem(file);
+        imagemDecodificada = await decodificarImagem(
+          arquivoPreparado,
+          file.name || 'fotografia'
+        );
 
-            if (data && data.sucesso === false) {
-              finalizar(new Error(data.mensagem || 'Falha ao consultar o resultado do envio.'));
-              return;
-            }
+        const larguraOriginal = imagemDecodificada.width;
+        const alturaOriginal = imagemDecodificada.height;
 
-            script.remove();
-            scriptAtual = null;
-            temporizador = setTimeout(consultar, 1500);
-          };
-
-          script.onerror = function() {
-            script.remove();
-            scriptAtual = null;
-            temporizador = setTimeout(consultar, 2000);
-          };
-
-          script.src = APPS_SCRIPT_URL + '?' + parametros.toString();
-          document.head.appendChild(script);
+        if (!larguraOriginal || !alturaOriginal) {
+          throw new Error('A fotografia "' + file.name + '" não possui dimensões válidas.');
         }
 
-        // Inicia a consulta logo após o envio do POST.
-        consultar();
-      });
+        // Reduz fotos de câmeras de alta resolução antes de gerar Base64.
+        const dimensaoMaxima = 1600;
+        const escala = Math.min(
+          1,
+          dimensaoMaxima / Math.max(larguraOriginal, alturaOriginal)
+        );
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(larguraOriginal * escala));
+        canvas.height = Math.max(1, Math.round(alturaOriginal * escala));
+
+        const contexto = canvas.getContext('2d', { alpha: false });
+
+        if (!contexto) {
+          throw new Error('Não foi possível preparar a fotografia "' + file.name + '".');
+        }
+
+        contexto.fillStyle = '#ffffff';
+        contexto.fillRect(0, 0, canvas.width, canvas.height);
+        contexto.drawImage(
+          imagemDecodificada,
+          0,
+          0,
+          canvas.width,
+          canvas.height
+        );
+
+        // Mantém o arquivo abaixo do limite de 2 MB exigido pelo Apps Script.
+        const limiteBytes = 1.75 * 1024 * 1024;
+        let qualidade = 0.82;
+        let blob = null;
+
+        for (let tentativa = 0; tentativa < 6; tentativa++) {
+          blob = await new Promise((resolve, reject) => {
+            canvas.toBlob(
+              resultado => resultado
+                ? resolve(resultado)
+                : reject(new Error('O celular não conseguiu comprimir a fotografia "' + file.name + '".')),
+              'image/jpeg',
+              qualidade
+            );
+          });
+
+          if (blob.size <= limiteBytes) break;
+
+          qualidade -= 0.10;
+        }
+
+        // Se ainda estiver grande, reduz também as dimensões.
+        if (!blob || blob.size > limiteBytes) {
+          const canvasMenor = document.createElement('canvas');
+          canvasMenor.width = Math.max(1, Math.round(canvas.width * 0.75));
+          canvasMenor.height = Math.max(1, Math.round(canvas.height * 0.75));
+
+          const contextoMenor = canvasMenor.getContext('2d', { alpha: false });
+          contextoMenor.fillStyle = '#ffffff';
+          contextoMenor.fillRect(0, 0, canvasMenor.width, canvasMenor.height);
+          contextoMenor.drawImage(
+            canvas,
+            0,
+            0,
+            canvasMenor.width,
+            canvasMenor.height
+          );
+
+          blob = await new Promise((resolve, reject) => {
+            canvasMenor.toBlob(
+              resultado => resultado
+                ? resolve(resultado)
+                : reject(new Error('Não foi possível reduzir a foto "' + file.name + '".')),
+              'image/jpeg',
+              0.62
+            );
+          });
+        }
+
+        if (!blob || blob.size > 2 * 1024 * 1024) {
+          throw new Error(
+            'A fotografia "' + file.name + '" continua muito grande após a compressão. Tente selecionar uma cópia menor.'
+          );
+        }
+
+        const base64 = await blobParaBase64(blob);
+
+        return {
+          name: file.name || 'fotografia.jpg',
+          mimeType: 'image/jpeg',
+          base64: base64
+        };
+
+      } catch (erro) {
+        throw new Error(
+          'Não foi possível processar a fotografia "' +
+          (file.name || 'sem nome') + '": ' +
+          (erro && erro.message ? erro.message : 'erro desconhecido')
+        );
+      } finally {
+        if (
+          imagemDecodificada &&
+          typeof imagemDecodificada.close === 'function'
+        ) {
+          imagemDecodificada.close();
+        }
+      }
     }
 
     function enviarPost(payload) {
@@ -627,7 +700,6 @@
 
         iframe.name = frameName;
         iframe.style.display = 'none';
-        iframe.setAttribute('aria-hidden', 'true');
         document.body.appendChild(iframe);
 
         const postForm = document.createElement('form');
@@ -644,20 +716,44 @@
         postForm.appendChild(campo);
         document.body.appendChild(postForm);
 
-        // Começa a consultar o resultado e envia o formulário oculto.
-        const consulta = consultarResultado(payload.requestId, iframe, postForm);
+        let finalizado = false;
 
-        try {
-          postForm.submit();
-        } catch (erro) {
-          reject(new Error(
-            'Não foi possível enviar os dados ao Google Apps Script: ' +
-            (erro.message || erro)
+        const timer = setTimeout(() => {
+          finalizar(new Error(
+            'O Google demorou para responder. Confira a planilha antes de reenviar.'
           ));
-          return;
+        }, 90000);
+
+        function finalizar(erro, resultado) {
+          if (finalizado) return;
+          finalizado = true;
+
+          clearTimeout(timer);
+          window.removeEventListener('message', receberResposta);
+
+          postForm.remove();
+          iframe.remove();
+
+          if (erro) reject(erro);
+          else resolve(resultado);
         }
 
-        consulta.then(resolve).catch(reject);
+        function receberResposta(event) {
+          const data = event.data;
+
+          if (
+            !data ||
+            data.source !== 'posturas-denuncias' ||
+            data.requestId !== payload.requestId
+          ) {
+            return;
+          }
+
+          finalizar(null, data.resultado);
+        }
+
+        window.addEventListener('message', receberResposta);
+        postForm.submit();
       });
     }
 
@@ -676,6 +772,7 @@
       limparErro();
 
       try {
+        button.textContent = 'PREPARANDO FOTOGRAFIAS...';
         const fotos = await Promise.all(
           fotosSelecionadas.map(comprimirImagem)
         );
