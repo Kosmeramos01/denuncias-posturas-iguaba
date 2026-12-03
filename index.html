@@ -731,13 +731,111 @@
       }
     }
 
+    function consultarResultadoEnvio(requestId, tempoMaximoMs = 120000) {
+      return new Promise((resolve, reject) => {
+        const inicio = Date.now();
+        let encerrado = false;
+        let temporizador = null;
+        let scriptAtual = null;
+
+        function limpar() {
+          if (temporizador) clearTimeout(temporizador);
+          if (scriptAtual) scriptAtual.remove();
+          try {
+            delete window[callbackName];
+          } catch (_) {
+            window[callbackName] = undefined;
+          }
+        }
+
+        const callbackName =
+          'retornoDenuncia_' +
+          Date.now() +
+          '_' +
+          Math.floor(Math.random() * 1000000);
+
+        function concluir(erro, resultado) {
+          if (encerrado) return;
+          encerrado = true;
+          limpar();
+
+          if (erro) reject(erro);
+          else resolve(resultado);
+        }
+
+        function consultar() {
+          if (encerrado) return;
+
+          if (Date.now() - inicio >= tempoMaximoMs) {
+            concluir(new Error(
+              'O Google ainda não confirmou o processamento após 2 minutos. ' +
+              'A denúncia pode já ter sido registrada. Confira a planilha pelo protocolo antes de tentar novamente.'
+            ));
+            return;
+          }
+
+          if (scriptAtual) {
+            scriptAtual.remove();
+            scriptAtual = null;
+          }
+
+          const separador = APPS_SCRIPT_URL.includes('?') ? '&' : '?';
+          const url =
+            APPS_SCRIPT_URL + separador +
+            'acao=consultar_envio' +
+            '&requestId=' + encodeURIComponent(requestId) +
+            '&callback=' + encodeURIComponent(callbackName) +
+            '&_=' + Date.now();
+
+          window[callbackName] = function (resposta) {
+            if (encerrado) return;
+
+            if (
+              resposta &&
+              resposta.encontrado === true &&
+              resposta.resultado
+            ) {
+              if (resposta.resultado.sucesso === true) {
+                concluir(null, resposta.resultado);
+              } else {
+                concluir(new Error(
+                  resposta.resultado.mensagem ||
+                  'O Apps Script não conseguiu concluir o registro.'
+                ));
+              }
+              return;
+            }
+
+            // Ainda não há resultado no cache: o POST pode estar
+            // processando as fotos no Drive. Continua consultando.
+            temporizador = setTimeout(consultar, 1800);
+          };
+
+          scriptAtual = document.createElement('script');
+          scriptAtual.src = url;
+          scriptAtual.async = true;
+
+          scriptAtual.onerror = function () {
+            if (encerrado) return;
+            // Falha transitória de rede/JSONP: tenta novamente.
+            temporizador = setTimeout(consultar, 2500);
+          };
+
+          document.head.appendChild(scriptAtual);
+        }
+
+        consultar();
+      });
+    }
+
     function enviarPost(payload) {
       return new Promise((resolve, reject) => {
-        const frameName = 'respostaAppsScript_' + Date.now();
+        const frameName = 'envioAppsScript_' + Date.now();
         const iframe = document.createElement('iframe');
 
         iframe.name = frameName;
         iframe.style.display = 'none';
+        iframe.setAttribute('aria-hidden', 'true');
         document.body.appendChild(iframe);
 
         const postForm = document.createElement('form');
@@ -754,44 +852,32 @@
         postForm.appendChild(campo);
         document.body.appendChild(postForm);
 
-        let finalizado = false;
+        let postIniciado = false;
 
-        const timer = setTimeout(() => {
-          finalizar(new Error(
-            'O Google demorou para responder. Confira a planilha antes de reenviar.'
-          ));
-        }, 90000);
-
-        function finalizar(erro, resultado) {
-          if (finalizado) return;
-          finalizado = true;
-
-          clearTimeout(timer);
-          window.removeEventListener('message', receberResposta);
-
+        try {
+          // Dispara o POST uma única vez. A confirmação não depende
+          // de postMessage do iframe: é consultada no doGet/JSONP.
+          postForm.submit();
+          postIniciado = true;
+        } catch (erro) {
           postForm.remove();
           iframe.remove();
-
-          if (erro) reject(erro);
-          else resolve(resultado);
+          reject(new Error(
+            'Não foi possível enviar os dados ao Google: ' +
+            (erro && erro.message ? erro.message : erro)
+          ));
+          return;
         }
 
-        function receberResposta(event) {
-          const data = event.data;
-
-          if (
-            !data ||
-            data.source !== 'posturas-denuncias' ||
-            data.requestId !== payload.requestId
-          ) {
-            return;
-          }
-
-          finalizar(null, data.resultado);
+        if (postIniciado) {
+          consultarResultadoEnvio(payload.requestId)
+            .then(resolve)
+            .catch(reject)
+            .finally(() => {
+              postForm.remove();
+              iframe.remove();
+            });
         }
-
-        window.addEventListener('message', receberResposta);
-        postForm.submit();
       });
     }
 
