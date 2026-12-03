@@ -397,6 +397,7 @@
 
     // Mantém as fotografias escolhidas em seleções separadas.
     let fotosSelecionadas = [];
+    const imagensDePrevia = new WeakMap();
 
     function mostrarErro(mensagem) {
       errorBox.textContent = mensagem;
@@ -424,6 +425,7 @@
         img.alt = 'Pré-visualização da fotografia ' + (index + 1);
         img.dataset.objectUrl = URL.createObjectURL(file);
         img.src = img.dataset.objectUrl;
+        imagensDePrevia.set(file, img);
 
         const remover = document.createElement('button');
         remover.type = 'button';
@@ -571,31 +573,38 @@
     }
 
     async function obterImagemDaPrevia(file, indice) {
-      const imagens = preview.querySelectorAll('.photo-item img');
-      const imagemPrevia = imagens[indice];
+      // Usa exatamente o mesmo elemento de imagem que o cidadão já visualizou.
+      // Isso evita tentar abrir novamente o URI temporário fornecido pelo Android.
+      const imagemPrevia = imagensDePrevia.get(file);
 
       if (imagemPrevia) {
         try {
-          if (!imagemPrevia.complete || !imagemPrevia.naturalWidth) {
+          if (typeof imagemPrevia.decode === 'function') {
+            await imagemPrevia.decode();
+          } else if (!imagemPrevia.complete || !imagemPrevia.naturalWidth) {
             await new Promise((resolve, reject) => {
-              imagemPrevia.addEventListener('load', resolve, { once: true });
-              imagemPrevia.addEventListener('error', reject, { once: true });
-              // Evita espera infinita em navegadores móveis.
-              setTimeout(() => reject(new Error('A prévia da imagem não terminou de carregar.')), 12000);
+              imagemPrevia.onload = resolve;
+              imagemPrevia.onerror = () => reject(
+                new Error('A prévia da fotografia não pôde ser decodificada.')
+              );
             });
           }
 
-          if (imagemPrevia.naturalWidth > 0 && imagemPrevia.naturalHeight > 0) {
+          const largura = imagemPrevia.naturalWidth;
+          const altura = imagemPrevia.naturalHeight;
+
+          if (largura > 0 && altura > 0) {
             return {
               imagem: imagemPrevia,
               temporaria: false
             };
           }
         } catch (erroPrevia) {
-          // Se a prévia não estiver disponível, tenta a conversão/decodificação alternativa.
+          // Tenta decodificar os bytes originais/converter HEIC abaixo.
         }
       }
 
+      // Fallback: decodifica diretamente o arquivo, convertendo HEIC/HEIF antes.
       const preparado = await prepararArquivoImagem(file);
       const imagem = await decodificarImagem(
         preparado,
@@ -897,11 +906,15 @@
 
       try {
         button.textContent = 'PREPARANDO FOTOGRAFIAS...';
-        const fotos = await Promise.all(
-          fotosSelecionadas.map((arquivo, indice) =>
-            comprimirImagem(arquivo, indice)
-          )
-        );
+        const fotos = [];
+        for (let indice = 0; indice < fotosSelecionadas.length; indice++) {
+          button.textContent =
+            'PREPARANDO FOTOGRAFIA ' + (indice + 1) +
+            ' DE ' + fotosSelecionadas.length + '...';
+          fotos.push(
+            await comprimirImagem(fotosSelecionadas[indice], indice)
+          );
+        }
 
         const requestId = (
           window.crypto && crypto.randomUUID
